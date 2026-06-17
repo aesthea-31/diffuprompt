@@ -42,7 +42,7 @@ const GEMINI_MODEL_PRIORITY = [
  * @returns {Promise<string[]>} e.g. ["models/gemini-2.5-flash", ...]
  */
 async function fetchGeminiModelList(apiKey) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey.trim())}`;
   const response = await fetch(url);
   if (!response.ok) {
     const errData = await response.json().catch(() => ({}));
@@ -147,7 +147,7 @@ Negative Prompt: [ ${negText} ]
 Target Sampling Steps: ${steps}`;
 
   const modelId = await chooseBestGeminiModel(apiKey);
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${apiKey}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
   console.log(`[GeminiAnalyzer] fetchGeminiSemanticAnalysis → model: ${modelId}`);
 
   const response = await fetch(url, {
@@ -169,8 +169,11 @@ Target Sampling Steps: ${steps}`;
   console.log(`[GeminiAnalyzer] SemanticAnalysis full response (model: ${modelId}):`, data);
 
   if (!response.ok) {
-    const errMsg = (typeof data === "object" && data?.error?.message)
+    let errMsg = (typeof data === "object" && data?.error?.message)
       ? data.error.message : `HTTP ${response.status}`;
+    if (response.status === 401 || errMsg.includes("invalid authentication credentials")) {
+      errMsg = "Gemini APIキーが無効、または正しくありません。正しいAPIキーを設定し直してください。";
+    }
     throw new Error(errMsg);
   }
 
@@ -259,7 +262,7 @@ Rules:
 
   // 固定モデル: gemini-2.5-flash-lite
   const modelId = "gemini-2.5-flash-lite";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${apiKey}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
   console.log("[GeminiAnalyzer] fetchGeminiPromptAnalysis → model:", modelId);
 
   const response = await fetch(url, {
@@ -285,8 +288,11 @@ Rules:
   console.log("[GeminiAnalyzer] PromptAnalysis full response:", apiData);
 
   if (!response.ok) {
-    const errMsg = (typeof apiData === "object" && apiData?.error?.message)
+    let errMsg = (typeof apiData === "object" && apiData?.error?.message)
       ? apiData.error.message : `HTTP ${response.status}`;
+    if (response.status === 401 || errMsg.includes("invalid authentication credentials")) {
+      errMsg = "Gemini APIキーが無効、または正しくありません。正しいAPIキーを設定し直してください。";
+    }
     throw new Error(errMsg);
   }
 
@@ -612,6 +618,39 @@ document.addEventListener("DOMContentLoaded", () => {
   if (btn) {
     btn.addEventListener("click", analyzeWorkspacePrompt);
     console.log("[GeminiAnalyzer] btn-run-intelligence-analysis listener attached.");
+  }
+
+  // Workspace API key UI logic
+  const wsKeyInput = document.getElementById("input-workspace-gemini-key");
+  const wsKeySaveBtn = document.getElementById("btn-save-workspace-gemini-key");
+  const wsKeyToggleBtn = document.getElementById("btn-toggle-workspace-gemini-key");
+  const wsKeyIcon = document.getElementById("icon-eye-workspace-gemini");
+
+  if (wsKeyInput) {
+    const savedKey = localStorage.getItem(_GEMINI_LS_KEY);
+    if (savedKey) wsKeyInput.value = savedKey;
+  }
+
+  if (wsKeySaveBtn && wsKeyInput) {
+    wsKeySaveBtn.addEventListener("click", () => {
+      const val = wsKeyInput.value.trim();
+      localStorage.setItem(_GEMINI_LS_KEY, val);
+      _showAnalysisToast("Gemini API Key saved.", "success");
+    });
+  }
+
+  if (wsKeyToggleBtn && wsKeyInput && wsKeyIcon) {
+    wsKeyToggleBtn.addEventListener("click", () => {
+      if (wsKeyInput.type === "password") {
+        wsKeyInput.type = "text";
+        wsKeyIcon.classList.remove("fa-eye");
+        wsKeyIcon.classList.add("fa-eye-slash");
+      } else {
+        wsKeyInput.type = "password";
+        wsKeyIcon.classList.remove("fa-eye-slash");
+        wsKeyIcon.classList.add("fa-eye");
+      }
+    });
   }
 });
 
