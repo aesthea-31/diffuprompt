@@ -1,0 +1,24 @@
+/* Gemini Analyzer UI Stylesheet */
+
+/* Gemini Analyzer Panel Glow */
+.gemini-analyzer-glow {
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.08),
+              0 4px 28px rgba(99, 102, 241, 0.05);
+  transition: box-shadow 0.3s ease, border-color 0.3s ease;
+}
+
+.gemini-analyzer-glow:hover {
+  box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.16),
+              0 4px 32px rgba(168, 85, 247, 0.1);
+  border-color: rgba(168, 85, 247, 0.25) !important;
+}
+
+/* Micro-animations for placeholder cards */
+.analyzer-placeholder-card {
+  transition: transform 0.2s ease, border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.analyzer-placeholder-card:hover {
+  transform: translateY(-2px);
+  background-color: rgba(15, 23, 42, 0.6) !important;
+}
