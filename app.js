@@ -4825,30 +4825,6 @@ window.archiveCommitFromOverlay = function(conceptId, commitId) {
 //  PROMPT INTELLIGENCE ANALYZER — Hook Integration
 // ============================================================
 document.addEventListener("DOMContentLoaded", () => {
-  let debounceTimeout = null;
-
-  // 1. Workspace Prompt change hook (via updateOutput)
-  const _origUpdateOutput = window.updateOutput;
-  if (typeof _origUpdateOutput === "function") {
-    window.updateOutput = function() {
-      _origUpdateOutput.apply(this, arguments);
-
-      // Only run auto-analysis if the Gemini API Key is configured.
-      const apiKey = localStorage.getItem("diffu_gemini_api_key") || "";
-      if (apiKey.trim()) {
-        if (debounceTimeout) {
-          clearTimeout(debounceTimeout);
-        }
-        debounceTimeout = setTimeout(() => {
-          if (typeof window.analyzeWorkspacePrompt === "function") {
-            console.log("[GeminiAnalyzer] Workspace prompt changed. Triggering auto-analysis...");
-            window.analyzeWorkspacePrompt();
-          }
-        }, 2000); // 2 second debounce to prevent rate-limiting during fast updates
-      }
-    };
-  }
-
   // 2. Click listener hook for the "Run Intelligence Analysis" button
   const btn = document.getElementById("btn-run-intelligence-analysis");
   if (btn && typeof window.analyzeWorkspacePrompt === "function") {
