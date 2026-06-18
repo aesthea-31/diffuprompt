@@ -434,10 +434,55 @@ function computeTokenConflicts() {
 
   return conflictMap;
 }
+function parseTokenWeightIfNeeded(token) {
+  if (!token || !token.text) return;
+  let term = token.text.trim();
+  let weight = token.weight !== undefined && token.weight !== null ? token.weight : 1.0;
+  let cleanText = term;
+
+  // Pattern: (text:1.23)
+  let explicitWeightMatch = term.match(/^[\(\[]*(.*?)\s*:\s*([0-9.]+)\s*[\)\]]*$/);
+  if (explicitWeightMatch) {
+    cleanText = explicitWeightMatch[1].trim();
+    weight = parseFloat(explicitWeightMatch[2]);
+  } else {
+    // Count leading/trailing parentheses or brackets
+    let leadingP = 0;
+    let trailingP = 0;
+    while (term[leadingP] === '(') leadingP++;
+    while (term[term.length - 1 - trailingP] === ')') trailingP++;
+    
+    let pCount = Math.min(leadingP, trailingP);
+    if (pCount > 0) {
+      cleanText = term.substring(pCount, term.length - pCount).trim();
+      weight = Math.round(Math.pow(1.1, pCount) * 100) / 100;
+    } else {
+      // Brackets (reduce weight)
+      let leadingB = 0;
+      let trailingB = 0;
+      while (term[leadingB] === '[') leadingB++;
+      while (term[term.length - 1 - trailingB] === ']') trailingB++;
+      
+      let bCount = Math.min(leadingB, trailingB);
+      if (bCount > 0) {
+        cleanText = term.substring(bCount, term.length - bCount).trim();
+        weight = Math.round(Math.pow(0.9, bCount) * 100) / 100;
+      }
+    }
+  }
+
+  // Clean up any remaining brackets/parentheses inside if they slipped through
+  cleanText = cleanText.replace(/[()\[\]]/g, '').trim();
+  cleanText = cleanText.replace(/:[0-9.]+$/, '').trim();
+
+  token.text = cleanText;
+  token.weight = weight;
+}
 
 function ensurePhaseStructure(phase) {
   if (phase.isNegative) {
     if (!phase.tokens) phase.tokens = [];
+    phase.tokens.forEach(parseTokenWeightIfNeeded);
   } else {
     if (!phase.patterns || phase.patterns.length === 0) {
       phase.patterns = [
@@ -451,9 +496,14 @@ function ensurePhaseStructure(phase) {
     if (phase.activePatternIndex === undefined || phase.activePatternIndex === null) {
       phase.activePatternIndex = 0;
     }
+    phase.patterns.forEach(pat => {
+      if (!pat.tokens) pat.tokens = [];
+      pat.tokens.forEach(parseTokenWeightIfNeeded);
+    });
   }
   return phase;
 }
+
 
 function getPhaseTokens(phase) {
   if (phase.isNegative) {
@@ -1698,13 +1748,15 @@ window.handleAddTokenButton = function(phaseId) {
   
   const tokens = getPhaseTokens(phase);
   newTokensText.forEach(text => {
-    tokens.push({
+    const tok = {
       id: "tok_" + Math.random().toString(36).substr(2, 9),
       text: text,
       weight: 1.0,
       isActive: true,
       isCore: false
-    });
+    };
+    parseTokenWeightIfNeeded(tok);
+    tokens.push(tok);
   });
   
   input.value = "";
@@ -1783,6 +1835,27 @@ window.toggleTokenActive = function(phaseId, tokenId) {
   }
 };
 
+function syncActiveConceptLayers() {
+  if (state.activeConcept) {
+    const concept = state.concepts.find(c => c.id === state.activeConcept);
+    if (concept) {
+      const layersMap = {};
+      let phaseIndexCounter = 0;
+      state.phases.forEach(ph => {
+        const layerName = ph._layerName || "medium";
+        if (!layersMap[layerName]) layersMap[layerName] = [];
+        
+        let phaseCopy = JSON.parse(JSON.stringify(ph));
+        ensurePhaseStructure(phaseCopy);
+        phaseCopy._originalIndex = phaseIndexCounter++;
+        layersMap[layerName].push(phaseCopy);
+      });
+      concept.layers = layersMap;
+      saveConceptsToStorage();
+    }
+  }
+}
+
 window.updateTokenWeight = function(phaseId, tokenId, newWeight) {
   const phase = state.phases.find(p => p.id === phaseId);
   if (!phase) return;
@@ -1805,6 +1878,7 @@ window.updateTokenWeight = function(phaseId, tokenId, newWeight) {
     if (input) {
       input.value = weightStr;
     }
+    syncActiveConceptLayers();
   }
 };
 
@@ -1841,6 +1915,7 @@ window.updateTokenWeightFromText = function(phaseId, tokenId, textValue) {
     }
     
     updateOutput();
+    syncActiveConceptLayers();
   }
 };
 
@@ -1852,6 +1927,7 @@ window.resetTokenWeight = function(phaseId, tokenId) {
   const token = tokens.find(t => t.id === tokenId);
   if (token) {
     token.weight = 1.0;
+    syncActiveConceptLayers();
     renderApp();
   }
 };
@@ -2452,23 +2528,32 @@ function loadConcept(conceptId) {
 
   if (!confirm(`Load concept "${concept.name}"?\n現在のワークスペースは上書きされます。`)) return;
 
-  // Flatten all layer phases into state.phases (preserving order: layer order)
-  const allPhases = [];
-  Object.entries(concept.layers || {}).forEach(([layerName, phases]) => {
-    (phases || []).forEach(phase => {
-      // Tag phase with layer info for display
-      allPhases.push({ ...phase, _layerName: layerName });
+  let restoredPhases;
+  const commits = concept.commits || [];
+  if (commits.length > 0) {
+    // 最新のコミット (末尾) を使用
+    const latestCommit = commits[commits.length - 1];
+    restoredPhases = JSON.parse(JSON.stringify(latestCommit.phases));
+  } else {
+    // Flatten all layer phases into state.phases (preserving order: layer order)
+    const allPhases = [];
+    Object.entries(concept.layers || {}).forEach(([layerName, phases]) => {
+      (phases || []).forEach(phase => {
+        // Tag phase with layer info for display
+        allPhases.push({ ...phase, _layerName: layerName });
+      });
     });
-  });
 
-  // Restore the exact original phase order when saved, fallback to current behavior if old concept
-  allPhases.sort((a, b) => {
-    const idxA = a._originalIndex !== undefined ? a._originalIndex : Number.MAX_SAFE_INTEGER;
-    const idxB = b._originalIndex !== undefined ? b._originalIndex : Number.MAX_SAFE_INTEGER;
-    return idxA - idxB;
-  });
+    // Restore the exact original phase order when saved, fallback to current behavior if old concept
+    allPhases.sort((a, b) => {
+      const idxA = a._originalIndex !== undefined ? a._originalIndex : Number.MAX_SAFE_INTEGER;
+      const idxB = b._originalIndex !== undefined ? b._originalIndex : Number.MAX_SAFE_INTEGER;
+      return idxA - idxB;
+    });
 
-  const restoredPhases = JSON.parse(JSON.stringify(allPhases));
+    restoredPhases = JSON.parse(JSON.stringify(allPhases));
+  }
+
   restoredPhases.forEach(ensurePhaseStructure);
   state.phases = restoredPhases;
 
@@ -2476,7 +2561,7 @@ function loadConcept(conceptId) {
   state.activeConcept = conceptId;
   updateCommitButton();
 
-  showToast(`Loaded concept "${concept.name}" (${Object.keys(concept.layers).join(", ")})`, "success");
+  showToast(`Loaded concept "${concept.name}"`, "success");
   renderApp();
   renderConceptLibrary(); // カードのアクティブ状態を更新
 }
@@ -2699,6 +2784,10 @@ function saveConceptFromModal() {
   state.concepts.push(concept);
   saveConceptsToStorage();
 
+  // 新しく作成されたコンセプトをアクティブ化し、コミット可能にする
+  state.activeConcept = concept.id;
+  updateCommitButton();
+
   // If new custom category, update active filter to show it
   _conceptActiveCat = null;
 
@@ -2862,6 +2951,22 @@ function openBookmarkModal() {
         restoredPhases.forEach(ensurePhaseStructure);
         state.phases = restoredPhases;
         state.activeConcept = targetConcept.id;
+
+        // layers も同期する
+        const layersMap = {};
+        let phaseIndexCounter = 0;
+        state.phases.forEach(phase => {
+          const layerName = phase._layerName || "medium";
+          if (!layersMap[layerName]) layersMap[layerName] = [];
+          
+          let phaseCopy = JSON.parse(JSON.stringify(phase));
+          ensurePhaseStructure(phaseCopy);
+          phaseCopy._originalIndex = phaseIndexCounter++;
+          layersMap[layerName].push(phaseCopy);
+        });
+        targetConcept.layers = layersMap;
+        saveConceptsToStorage();
+
         updateCommitButton();
 
         renderApp();
@@ -2961,9 +3066,26 @@ function commitToConceptHistory() {
   };
 
   concept.commits.push(newCommit);
+
+  // layers も最新コミット（state.phases）のディープコピーで同期する
+  const layersMap = {};
+  let phaseIndexCounter = 0;
+  state.phases.forEach(phase => {
+    const layerName = phase._layerName || "medium";
+    if (!layersMap[layerName]) layersMap[layerName] = [];
+    
+    let phaseCopy = JSON.parse(JSON.stringify(phase));
+    ensurePhaseStructure(phaseCopy);
+    phaseCopy._originalIndex = phaseIndexCounter++;
+    layersMap[layerName].push(phaseCopy);
+  });
+  concept.layers = layersMap;
+
   saveConceptsToStorage();
   updateCommitButton();
-  renderConceptLibrary();
+  
+  // 保存後にWORKSPACEを再レンダリングし、保持しているすべてのPatternデータ配列をそのまま維持
+  renderApp();
 
   showToast(`✔ Commit #${commitIndex} を "${concept.name}" に保存しました（計 ${concept.commits.length} commits）`);
 }
@@ -3029,6 +3151,21 @@ window.restoreCommit = function(conceptId, commitId) {
   const restoredPhases = JSON.parse(JSON.stringify(commit.phases));
   restoredPhases.forEach(ensurePhaseStructure);
   state.phases = restoredPhases;
+
+  // layers も復元した状態のディープコピーで同期する
+  const layersMap = {};
+  let phaseIndexCounter = 0;
+  state.phases.forEach(phase => {
+    const layerName = phase._layerName || "medium";
+    if (!layersMap[layerName]) layersMap[layerName] = [];
+    
+    let phaseCopy = JSON.parse(JSON.stringify(phase));
+    ensurePhaseStructure(phaseCopy);
+    phaseCopy._originalIndex = phaseIndexCounter++;
+    layersMap[layerName].push(phaseCopy);
+  });
+  concept.layers = layersMap;
+  saveConceptsToStorage();
 
   showToast(`Restored to commit "${commit.message}"`, "success");
   renderApp();
@@ -3298,6 +3435,21 @@ window.restoreArchivedCardDirectly = function(conceptId, commitId) {
   state.phases = restoredPhases;
   state.activeConcept = conceptId;
   
+  // layers も復元した状態のディープコピーで同期する
+  const layersMap = {};
+  let phaseIndexCounter = 0;
+  state.phases.forEach(phase => {
+    const layerName = phase._layerName || "medium";
+    if (!layersMap[layerName]) layersMap[layerName] = [];
+    
+    let phaseCopy = JSON.parse(JSON.stringify(phase));
+    ensurePhaseStructure(phaseCopy);
+    phaseCopy._originalIndex = phaseIndexCounter++;
+    layersMap[layerName].push(phaseCopy);
+  });
+  concept.layers = layersMap;
+  saveConceptsToStorage();
+  
   if (typeof updateCommitButton === "function") updateCommitButton();
   renderApp();
   showToast(`アーカイブから「${commit.message}」を復元しました`);
@@ -3429,13 +3581,17 @@ function renderDiffWeight(olderCommit, newerCommit, label) {
     newTokens.forEach(newTok => {
       const oldTok = oldTokens.find(t => t.id === newTok.id);
       if (!oldTok) return;
-      if (Math.abs(parseFloat(newTok.weight) - parseFloat(oldTok.weight)) > 0.001) {
+      
+      const oldWVal = (oldTok.weight !== undefined && oldTok.weight !== null && !isNaN(parseFloat(oldTok.weight))) ? parseFloat(oldTok.weight) : 1.0;
+      const newWVal = (newTok.weight !== undefined && newTok.weight !== null && !isNaN(parseFloat(newTok.weight))) ? parseFloat(newTok.weight) : 1.0;
+
+      if (Math.abs(newWVal - oldWVal) > 0.001) {
         // find pattern context
         const patternCtx = getTokenPatternContext(newPhase, newTok.id);
         changes.push({
           text: newTok.text,
-          oldW: parseFloat(oldTok.weight).toFixed(2),
-          newW: parseFloat(newTok.weight).toFixed(2),
+          oldW: oldWVal.toFixed(2),
+          newW: newWVal.toFixed(2),
           phase: newPhase.name,
           ctx: patternCtx
         });
