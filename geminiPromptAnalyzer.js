@@ -252,13 +252,24 @@ Return ONLY valid JSON matching this exact structure:
   ],
   "phaseHierarchyProblems": [
     { "phase": "phase name", "issue": "Description of the issue", "suggestion": "How to fix it" }
+  ],
+  "dangerPositives": [
+    { "text": "token text", "reason": "Why this positive token is risky or destabilizing" }
+  ],
+  "dangerNegatives": [
+    { "text": "token text", "reason": "Why this negative token is dangerous or overly suppressive" }
   ]
 }
+
+Analysis Conditions:
+- DANGER POSITIVES: Detect tokens containing explicit negations ("no", "non", "not"), negative prefixes (e.g., "irregularity"), suppressive words (e.g., "suppression"), generation-halting words (e.g., "separation"), and explicitly low/high frequency terms that disrupt the intended style.
+- DANGER NEGATIVES: Detect generation-halting words (e.g., "separation"), structural topology terms (e.g., "structure", "edge"), highly specific concepts (e.g., "bad anatomy"), and words that suppress the "main/auxiliary phases" of the style defined in the positive prompt.
 
 Rules:
 - Return 3–6 items per array where applicable. Return empty array [] if none found.
 - All string values must be concise (max 120 chars).
-- Do NOT include any text outside the JSON object.`;
+- Do NOT include any text outside the JSON object.
+- CRITICAL: The explanation fields (reason, description, suggestion, issue) MUST BE OUTPUT STRICTLY IN JAPANESE (必ず日本語で出力すること). Token texts, concept names, and phase names should remain in their original English.`;
 
   // 固定モデル: gemini-2.5-flash-lite
   const modelId = "gemini-2.5-flash-lite";
@@ -472,6 +483,34 @@ function renderWorkspaceGeminiResult(result) {
         Analyzed by <span class="text-indigo-400 font-semibold">${result._usedModel || "gemini-2.5-flash-lite"}</span>
       </div>
     `;
+    // Update summary truncated text for the button card
+    optimization.textContent = `${scoreLabel} · ${totalIssues} issue${totalIssues !== 1 ? 's' : ''} · ${result._usedModel || 'gemini-2.5-flash-lite'}`;
+  }
+
+  // ── Danger Positives ─────────────────────────────────────
+  const dangerPos = el("pia-danger-positives");
+  if (dangerPos) {
+    const items = result.dangerPositives || [];
+    dangerPos.textContent = items.length > 0
+      ? items.map(i => i.text || i.token || i).join(" · ")
+      : "None detected.";
+  }
+
+  // ── Danger Negatives ─────────────────────────────────────
+  const dangerNeg = el("pia-danger-negatives");
+  if (dangerNeg) {
+    const items = result.dangerNegatives || [];
+    dangerNeg.textContent = items.length > 0
+      ? items.map(i => i.text || i.token || i).join(" · ")
+      : "None detected.";
+  }
+
+  // Cache result on window for modal access
+  window._piaLastResult = result;
+
+  // app.js のバインディングを更新してトークンバッジに反映する
+  if (typeof applyGeminiAnalysisBindings === 'function') {
+    applyGeminiAnalysisBindings(result);
   }
 }
 
@@ -491,12 +530,14 @@ function renderWorkspaceGeminiResult(result) {
 async function analyzeWorkspacePrompt() {
   const btn    = document.getElementById("btn-run-intelligence-analysis");
   const panels = [
+    "pia-optimization",
+    "pia-layer-order",
     "pia-strongest-tokens",
     "pia-weakest-tokens",
-    "pia-semantic-conflicts",
     "pia-redundant-tokens",
-    "pia-layer-order",
-    "pia-optimization"
+    "pia-semantic-conflicts",
+    "pia-danger-positives",
+    "pia-danger-negatives"
   ];
 
   // ── Guard: API key ──────────────────────────────────────
@@ -652,7 +693,243 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
+
+  // ── PIA Category Button → Modal ─────────────────────────
+  _initPiaCategoryButtons();
 });
+
+// ============================================================
+// PIA MODAL CONTROLLER
+// ============================================================
+
+/**
+ * Builds rich HTML content for the modal based on the category key
+ * and the cached analysis result (window._piaLastResult).
+ *
+ * @param {string} category - e.g. "strongest", "weakest", ...
+ * @returns {string} HTML string
+ */
+function _buildPiaModalContent(category) {
+  const result = window._piaLastResult;
+
+  function escH(s) { return _escHtml(s); }
+
+  function itemCard(title, subtitle, badge) {
+    return `<div class="pia-modal-item">
+      ${badge ? `<span class="pia-modal-item-tag">${escH(badge)}</span>` : ""}
+      <div class="pia-modal-item-title">${escH(title)}</div>
+      ${subtitle ? `<div class="pia-modal-item-sub">${escH(subtitle)}</div>` : ""}
+    </div>`;
+  }
+
+  function emptyState(icon = "fa-inbox") {
+    return `<div class="pia-modal-empty">
+      <i class="fa-solid ${icon}"></i>
+      <span>No data available yet.<br>Run the analysis first.</span>
+    </div>`;
+  }
+
+  if (!result) return emptyState();
+
+  if (category === "optimization") {
+    const totalIssues =
+      (result.semanticConflicts?.length  || 0) +
+      (result.redundantTokens?.length    || 0) +
+      (result.duplicateConcepts?.length  || 0) +
+      (result.incorrectTokenOrdering?.length || 0) +
+      (result.phaseHierarchyProblems?.length || 0);
+    const strongCount = result.strongestTokens?.length || 0;
+    const weakCount   = result.weakestTokens?.length   || 0;
+    let scoreLabel = "Excellent";
+    let scoreHue   = "#34d399";
+    if (totalIssues >= 8)      { scoreLabel = "Needs Work"; scoreHue = "#f87171"; }
+    else if (totalIssues >= 4) { scoreLabel = "Fair";       scoreHue = "#fbbf24"; }
+    else if (totalIssues >= 2) { scoreLabel = "Good";       scoreHue = "#22d3ee"; }
+
+    return `
+      <div style="background:rgba(15,23,42,0.6);border-radius:12px;padding:14px;margin-bottom:12px;border:1px solid rgba(99,102,241,0.2)">
+        <div style="font-size:22px;font-weight:800;color:${scoreHue};margin-bottom:4px;">${scoreLabel}</div>
+        <div style="font-size:11px;color:#64748b;">${totalIssues} total issue${totalIssues !== 1 ? "s" : ""} detected</div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px;">
+        <div class="pia-modal-item"><div class="pia-modal-item-title" style="color:#34d399;">${strongCount} Strong</div><div class="pia-modal-item-sub">High-impact tokens</div></div>
+        <div class="pia-modal-item"><div class="pia-modal-item-title" style="color:#f87171;">${weakCount} Weak</div><div class="pia-modal-item-sub">Low-influence tokens</div></div>
+        <div class="pia-modal-item"><div class="pia-modal-item-title" style="color:#fbbf24;">${result.semanticConflicts?.length || 0} Conflicts</div><div class="pia-modal-item-sub">Semantic contradictions</div></div>
+        <div class="pia-modal-item"><div class="pia-modal-item-title" style="color:#22d3ee;">${(result.redundantTokens?.length||0)+(result.duplicateConcepts?.length||0)} Redundant</div><div class="pia-modal-item-sub">Duplicates &amp; concepts</div></div>
+      </div>
+      <div class="pia-modal-section-label">Analyzed by</div>
+      <div class="pia-modal-item"><div class="pia-modal-item-title" style="color:#a5b4fc;">${escH(result._usedModel || "gemini-2.5-flash-lite")}</div></div>`;
+  }
+
+  if (category === "layer-order") {
+    const orderItems = (result.incorrectTokenOrdering || []);
+    const hierItems  = (result.phaseHierarchyProblems || []);
+    if (orderItems.length === 0 && hierItems.length === 0) return emptyState("fa-layer-group");
+    let html = "";
+    if (orderItems.length > 0) {
+      html += `<div class="pia-modal-section-label">Token Ordering Issues</div>`;
+      orderItems.forEach(i => {
+        html += itemCard(i.token || "—",
+          `Currently in: ${i.currentPhase} → Move to: ${i.suggestedPhase}. ${i.reason || ""}`,
+          "ORDERING");
+      });
+    }
+    if (hierItems.length > 0) {
+      html += `<div class="pia-modal-section-label">Phase Hierarchy Issues</div>`;
+      hierItems.forEach(i => {
+        html += itemCard(i.phase || "—",
+          `${i.issue || ""} ${i.suggestion ? "→ " + i.suggestion : ""}`,
+          "HIERARCHY");
+      });
+    }
+    return html;
+  }
+
+  if (category === "strongest") {
+    const items = result.strongestTokens || [];
+    if (!items.length) return emptyState("fa-arrow-up-right-dots");
+    return items.map(i => itemCard(
+      `${i.text}${i.weight != null ? ` (${i.weight}x)` : ""}`,
+      i.reason, "STRONG"
+    )).join("");
+  }
+
+  if (category === "weakest") {
+    const items = result.weakestTokens || [];
+    if (!items.length) return emptyState("fa-arrow-down-short-wide");
+    return items.map(i => itemCard(
+      `${i.text}${i.weight != null ? ` (${i.weight}x)` : ""}`,
+      i.reason, "WEAK"
+    )).join("");
+  }
+
+  if (category === "redundant") {
+    const redItems = result.redundantTokens || [];
+    const dupItems = result.duplicateConcepts || [];
+    if (!redItems.length && !dupItems.length) return emptyState("fa-clone");
+    let html = "";
+    if (redItems.length) {
+      html += `<div class="pia-modal-section-label">Redundant Tokens</div>`;
+      redItems.forEach(i => html += itemCard(i.text, `Duplicate of: ${i.duplicateOf} — ${i.suggestion || ""}`, "REDUNDANT"));
+    }
+    if (dupItems.length) {
+      html += `<div class="pia-modal-section-label">Duplicate Concepts</div>`;
+      dupItems.forEach(i => html += itemCard(`[Concept] ${i.concept}`,
+        `${(i.instances||[]).join(", ")} — ${i.suggestion || ""}`, "CONCEPT"));
+    }
+    return html;
+  }
+
+  if (category === "conflicts") {
+    const items = result.semanticConflicts || [];
+    if (!items.length) return emptyState("fa-triangle-exclamation");
+    return items.map(i => itemCard(
+      `${i.tokenA} ↔ ${i.tokenB}`,
+      i.description, "CONFLICT"
+    )).join("");
+  }
+
+  if (category === "danger-pos") {
+    const items = result.dangerPositives || [];
+    if (!items.length) return emptyState("fa-radiation");
+    return `<div class="pia-modal-section-label">Dangerous positive tokens — may destabilize the diffusion process</div>` +
+      items.map(i => itemCard(
+        i.text || i.token || String(i),
+        i.reason || i.description || "",
+        "DANGER +"
+      )).join("");
+  }
+
+  if (category === "danger-neg") {
+    const items = result.dangerNegatives || [];
+    if (!items.length) return emptyState("fa-skull-crossbones");
+    return `<div class="pia-modal-section-label">Dangerous negative tokens — may suppress intended content</div>` +
+      items.map(i => itemCard(
+        i.text || i.token || String(i),
+        i.reason || i.description || "",
+        "DANGER −"
+      )).join("");
+  }
+
+  return emptyState();
+}
+
+/** Category metadata: title, icon, accent color */
+const _PIA_CATEGORY_META = {
+  "optimization":  { title: "Optimization",     icon: "fa-solid fa-lightbulb",            color: "#f472b6" },
+  "layer-order":   { title: "Layer Order",       icon: "fa-solid fa-layer-group",           color: "#c084fc" },
+  "strongest":     { title: "Strongest Tokens",  icon: "fa-solid fa-arrow-up-right-dots",   color: "#34d399" },
+  "weakest":       { title: "Weakest Tokens",    icon: "fa-solid fa-arrow-down-short-wide", color: "#f87171" },
+  "redundant":     { title: "Redundant Tokens",  icon: "fa-solid fa-clone",                 color: "#22d3ee" },
+  "conflicts":     { title: "Semantic Conflicts",icon: "fa-solid fa-triangle-exclamation",  color: "#fbbf24" },
+  "danger-pos":    { title: "Danger Positives",  icon: "fa-solid fa-radiation",             color: "#fb923c" },
+  "danger-neg":    { title: "Danger Negatives",  icon: "fa-solid fa-skull-crossbones",      color: "#f87171" },
+};
+
+/**
+ * Opens the PIA detail modal for a given category.
+ * @param {string} category
+ */
+function openPiaModal(category) {
+  const overlay  = document.getElementById("pia-modal-overlay");
+  const titleEl  = document.getElementById("pia-modal-title");
+  const iconEl   = document.getElementById("pia-modal-icon");
+  const bodyEl   = document.getElementById("pia-modal-body");
+  if (!overlay) return;
+
+  const meta = _PIA_CATEGORY_META[category] || { title: category, icon: "fa-solid fa-circle-info", color: "#a5b4fc" };
+  titleEl.textContent = meta.title;
+  titleEl.style.color = meta.color;
+  iconEl.innerHTML    = `<i class="${meta.icon}" style="color:${meta.color}"></i>`;
+  bodyEl.innerHTML    = _buildPiaModalContent(category);
+
+  overlay.setAttribute("aria-hidden", "false");
+  overlay.classList.add("is-open");
+  document.body.style.overflow = "hidden";
+}
+
+/**
+ * Closes the PIA detail modal.
+ */
+function closePiaModal() {
+  const overlay = document.getElementById("pia-modal-overlay");
+  if (!overlay) return;
+  overlay.classList.remove("is-open");
+  overlay.setAttribute("aria-hidden", "true");
+  document.body.style.overflow = "";
+}
+
+/**
+ * Wires up all .pia-category-btn elements and the modal close button.
+ */
+function _initPiaCategoryButtons() {
+  // Category buttons
+  document.querySelectorAll(".pia-category-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const category = btn.getAttribute("data-category");
+      openPiaModal(category);
+    });
+  });
+
+  // Close button inside modal
+  const closeBtn = document.getElementById("pia-modal-close");
+  if (closeBtn) {
+    closeBtn.addEventListener("click", closePiaModal);
+  }
+
+  // Click on overlay backdrop to close
+  const overlay = document.getElementById("pia-modal-overlay");
+  if (overlay) {
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) closePiaModal();
+    });
+  }
+
+  // ESC key closes modal
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closePiaModal();
+  });
+}
 
 // ============================================================
 // GLOBAL EXPORT
@@ -664,5 +941,7 @@ window.fetchGeminiSemanticAnalysis = fetchGeminiSemanticAnalysis;
 window.fetchGeminiPromptAnalysis   = fetchGeminiPromptAnalysis;
 window.renderWorkspaceGeminiResult = renderWorkspaceGeminiResult;
 window.analyzeWorkspacePrompt      = analyzeWorkspacePrompt;
+window.openPiaModal                = openPiaModal;
+window.closePiaModal               = closePiaModal;
 
 console.log("[GeminiAnalyzer] Module loaded. All Gemini functions available.");

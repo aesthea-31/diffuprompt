@@ -1174,6 +1174,86 @@ window.savePhaseTitle = function(phaseId) {
   renderApp();
 };
 
+// ============================================================
+// GEMINI ANALYSIS BINDINGS
+// ============================================================
+
+/**
+ * _piaBindings
+ * Gemini解析結果をトークンUIにバインドするための正規化ストア。
+ * renderPhases() が参照し、バッジを付与する。
+ *
+ * 構造:
+ *   tokenBadges : Map<tokenTextLower, { type, reason }[]>
+ *     type: 'geminiConflict' | 'dangerPos' | 'dangerNeg' | 'layerOrderToken'
+ *   phaseFlags  : Map<phaseNameLower, Set<'layerOrder'|'phaseHierarchy'>>
+ */
+window._piaBindings = {
+  tokenBadges: new Map(), // key: token text (lowercase)
+  phaseFlags:  new Map(), // key: phase name (lowercase)
+};
+
+/**
+ * applyGeminiAnalysisBindings
+ * Gemini解析結果(result)を_piaBindingsに正規化して格納し、
+ * renderPhases()を呼び出してUIを更新する。
+ *
+ * @param {Object} result - fetchGeminiPromptAnalysis() の戻り値
+ */
+function applyGeminiAnalysisBindings(result) {
+  const tb = new Map();
+  const pf = new Map();
+
+  function addTokenBadge(textRaw, badge) {
+    if (!textRaw) return;
+    const key = String(textRaw).toLowerCase().trim();
+    if (!tb.has(key)) tb.set(key, []);
+    tb.get(key).push(badge);
+  }
+
+  function addPhaseFlag(phaseNameRaw, flag) {
+    if (!phaseNameRaw) return;
+    const key = String(phaseNameRaw).toLowerCase().trim();
+    if (!pf.has(key)) pf.set(key, new Set());
+    pf.get(key).add(flag);
+  }
+
+  // 1. Semantic Conflicts → geminiConflict バッジ
+  (result.semanticConflicts || []).forEach(c => {
+    const reason = c.description || '';
+    if (c.tokenA) addTokenBadge(c.tokenA, { type: 'geminiConflict', reason });
+    if (c.tokenB) addTokenBadge(c.tokenB, { type: 'geminiConflict', reason });
+  });
+
+  // 2. Danger Positives → dangerPos バッジ
+  (result.dangerPositives || []).forEach(d => {
+    addTokenBadge(d.text || d.token, { type: 'dangerPos', reason: d.reason || '' });
+  });
+
+  // 3. Danger Negatives → dangerNeg バッジ
+  (result.dangerNegatives || []).forEach(d => {
+    addTokenBadge(d.text || d.token, { type: 'dangerNeg', reason: d.reason || '' });
+  });
+
+  // 4. Layer Order — Token Ordering → layerOrderToken バッジ
+  (result.incorrectTokenOrdering || []).forEach(o => {
+    addTokenBadge(o.token, { type: 'layerOrderToken', reason: `Move: ${o.currentPhase} → ${o.suggestedPhase}. ${o.reason || ''}` });
+    // 現在のフェーズにもフラグ
+    if (o.currentPhase) addPhaseFlag(o.currentPhase, 'layerOrder');
+  });
+
+  // 5. Layer Order — Phase Hierarchy → phaseHierarchy フラグ
+  (result.phaseHierarchyProblems || []).forEach(p => {
+    if (p.phase) addPhaseFlag(p.phase, 'phaseHierarchy');
+  });
+
+  window._piaBindings.tokenBadges = tb;
+  window._piaBindings.phaseFlags  = pf;
+
+  // UIを再描画して反映
+  renderPhases();
+}
+
 // Render Phases & Tokens
 function renderPhases() {
   // ENFORCE STRICT ORDER: Positive phases always above Negative phases
@@ -1207,11 +1287,21 @@ function renderPhases() {
   }
   
   const conflictMap = computeTokenConflicts();
+  const piaBindings = window._piaBindings || { tokenBadges: new Map(), phaseFlags: new Map() };
   
   state.phases.forEach((phase, phaseIndex) => {
     const cMap = COLOR_CLASSES[phase.color] || COLOR_CLASSES.purple;
     const isFirst = phaseIndex === 0 || (phase.isNegative && phaseIndex > 0 && !state.phases[phaseIndex - 1].isNegative);
     const isLast = phaseIndex === state.phases.length - 1 || (!phase.isNegative && phaseIndex + 1 < state.phases.length && state.phases[phaseIndex + 1].isNegative);
+
+    // Phase-level layer order / hierarchy flags from Gemini
+    const phaseNameKey = phase.name.toLowerCase().trim();
+    const phaseGeminiFlags = piaBindings.phaseFlags.get(phaseNameKey) || new Set();
+    const phaseLayerOrderBadgeHtml = phaseGeminiFlags.size > 0
+      ? `<span class="pia-phase-badge-layer" title="Gemini: Layer Order / Phase Hierarchy issue detected">
+           <i class="fa-solid fa-layer-group text-[9px]"></i> Layer Issue
+         </span>`
+      : '';
     
     const phaseEl = document.createElement("div");
     phaseEl.className = `glass-panel rounded-xl overflow-hidden border ${cMap.border} ${phase.isActive ? '' : 'opacity-60'} transition-all duration-300`;
@@ -1231,9 +1321,26 @@ function renderPhases() {
         const isCore = !!tok.isCore;
         const conflictInfo = conflictMap.get(tok.id);
 
+        // ── Gemini binding lookup (by token text, case-insensitive) ──────
+        const tokKey = tok.text.toLowerCase().trim();
+        const geminiEntries = piaBindings.tokenBadges.get(tokKey) || [];
+        // Priority: Core blocks geminiConflict; dangerPos only on positive phase; dangerNeg only on negative
+        const effectiveGeminiEntries = geminiEntries.filter(e => {
+          if (e.type === 'geminiConflict' && isCore) return false; // Coreがある場合は競合バッジを出さない
+          if (e.type === 'dangerPos' && phase.isNegative) return false;
+          if (e.type === 'dangerNeg' && !phase.isNegative) return false;
+          return true;
+        });
+        // 最高優先度のGeminiバッジを決定
+        const hasGeminiConflict     = effectiveGeminiEntries.some(e => e.type === 'geminiConflict');
+        const hasGeminiDangerPos    = effectiveGeminiEntries.some(e => e.type === 'dangerPos');
+        const hasGeminiDangerNeg    = effectiveGeminiEntries.some(e => e.type === 'dangerNeg');
+        const hasGeminiLayerOrder   = effectiveGeminiEntries.some(e => e.type === 'layerOrderToken');
+        const hasAnyGeminiBadge = hasGeminiConflict || hasGeminiDangerPos || hasGeminiDangerNeg || hasGeminiLayerOrder;
+
         if (tok.isActive) {
           if (conflictInfo) {
-            // Override with warning styles
+            // Override with warning styles (local conflict map)
             if (conflictInfo.type === 'pos') {
               bgStyle = `background: rgba(234, 179, 8, 0.15)`;
               borderStyle = `border-amber-400/80`;
@@ -1243,6 +1350,22 @@ function renderPhases() {
               borderStyle = `border-orange-500/80`;
               glowStyle = `token-conflict-danger-glow`;
             }
+          } else if (hasGeminiConflict) {
+            bgStyle = `background: rgba(234, 179, 8, 0.12)`;
+            borderStyle = `border-amber-500/70`;
+            glowStyle = `token-conflict-warn-glow`;
+          } else if (hasGeminiDangerPos) {
+            bgStyle = `background: rgba(249, 115, 22, 0.12)`;
+            borderStyle = `border-orange-500/70`;
+            glowStyle = `token-conflict-danger-glow`;
+          } else if (hasGeminiDangerNeg) {
+            bgStyle = `background: rgba(239, 68, 68, 0.12)`;
+            borderStyle = `border-red-500/70`;
+            glowStyle = `shadow-[0_0_8px_rgba(239,68,68,0.25)]`;
+          } else if (hasGeminiLayerOrder) {
+            bgStyle = `background: rgba(168, 85, 247, 0.10)`;
+            borderStyle = `border-purple-400/60`;
+            glowStyle = `shadow-[0_0_8px_rgba(168,85,247,0.2)]`;
           } else if (isCore) {
             // Core token — golden priority style overrides weight coloring
             bgStyle = `background: rgba(234, 179, 8, 0.08)`;
@@ -1276,11 +1399,40 @@ function renderPhases() {
         const isTokFirst = tokIndex === 0;
         const isTokLast = tokIndex === tokens.length - 1;
 
-        // Conflict badge
+        // ── Badge HTML assembly ─────────────────────────────────────────
+        // 1. Local conflict badge (static SEMANTIC_CONFLICT_RULES ベース)
         let conflictBadgeHtml = '';
-        if (conflictInfo) {
+        if (conflictInfo && !isCore) {
           const badgeClass = conflictInfo.type === 'pos' ? 'token-conflict-badge' : 'token-conflict-badge is-danger';
           conflictBadgeHtml = `<span class="${badgeClass}" title="${conflictInfo.reason}">⚠ ${conflictInfo.type === 'pos' ? '競合' : '危険'}</span>`;
+        }
+
+        // 2. Gemini: ⚠競合 (Semantic Conflict) — Coreには付与しない
+        let geminiConflictBadgeHtml = '';
+        if (hasGeminiConflict && !conflictInfo) {
+          const r = effectiveGeminiEntries.find(e => e.type === 'geminiConflict')?.reason || '';
+          geminiConflictBadgeHtml = `<span class="token-conflict-badge" title="Gemini: ${r}">⚠ 競合</span>`;
+        }
+
+        // 3. Gemini: ⚠不安定 (Danger Positive)
+        let geminiDangerPosBadgeHtml = '';
+        if (hasGeminiDangerPos) {
+          const r = effectiveGeminiEntries.find(e => e.type === 'dangerPos')?.reason || '';
+          geminiDangerPosBadgeHtml = `<span class="pia-badge-danger-pos" title="Gemini: ${r}">⚠ 不安定</span>`;
+        }
+
+        // 4. Gemini: ⚠危険 (Danger Negative)
+        let geminiDangerNegBadgeHtml = '';
+        if (hasGeminiDangerNeg) {
+          const r = effectiveGeminiEntries.find(e => e.type === 'dangerNeg')?.reason || '';
+          geminiDangerNegBadgeHtml = `<span class="pia-badge-danger-neg" title="Gemini: ${r}">⚠ 危険</span>`;
+        }
+
+        // 5. Gemini: ⬆Layer (Layer Order Token)
+        let geminiLayerBadgeHtml = '';
+        if (hasGeminiLayerOrder) {
+          const r = effectiveGeminiEntries.find(e => e.type === 'layerOrderToken')?.reason || '';
+          geminiLayerBadgeHtml = `<span class="pia-badge-layer-token" title="Gemini: ${r}"><i class="fa-solid fa-layer-group text-[8px]"></i> Layer</span>`;
         }
 
         // Core mark button (only for positive phases)
@@ -1295,7 +1447,7 @@ function renderPhases() {
 
         return `
           <div class="token-badge flex flex-col md:flex-row md:items-center justify-between p-3 rounded-lg border ${borderStyle} ${glowStyle} transition-all duration-200 gap-3" style="${bgStyle}">
-            <div class="flex items-center gap-2.5">
+            <div class="flex items-center gap-2.5 flex-wrap">
               <!-- Active toggle -->
               <input type="checkbox" 
                      class="checkbox-cyber w-4.5 h-4.5" 
@@ -1307,11 +1459,17 @@ function renderPhases() {
               <!-- Core mark indicator -->
               ${isCore && !phase.isNegative ? '<span class="token-core-badge"><i class="fa-solid fa-star"></i> CORE</span>' : ''}
 
-              <!-- Conflict badge -->
+              <!-- Local conflict badge (SEMANTIC_CONFLICT_RULES ベース) -->
               ${conflictBadgeHtml}
 
+              <!-- Gemini badges -->
+              ${geminiConflictBadgeHtml}
+              ${geminiDangerPosBadgeHtml}
+              ${geminiDangerNegBadgeHtml}
+              ${geminiLayerBadgeHtml}
+
               <!-- Token name -->
-              <span class="text-sm font-medium ${tok.isActive ? (isCore ? 'text-amber-100' : 'text-slate-200') : 'text-slate-500 line-through'} break-all select-all">
+              <span class="text-sm font-medium ${tok.isActive ? (isCore ? 'text-amber-100' : (hasAnyGeminiBadge ? 'text-slate-100' : 'text-slate-200')) : 'text-slate-500 line-through'} break-all select-all">
                 ${tok.text}
               </span>
             </div>
@@ -1420,7 +1578,7 @@ function renderPhases() {
     phaseEl.innerHTML = `
       <!-- Phase Header -->
       <div class="flex flex-wrap items-center justify-between p-4 border-b border-slate-800/70 bg-slate-900/40 gap-3">
-        <div class="flex items-center gap-3">
+        <div class="flex items-center gap-3 flex-wrap">
           <!-- Active checkbox -->
           <input type="checkbox" 
                  class="checkbox-cyber w-4.5 h-4.5" 
@@ -1448,6 +1606,9 @@ function renderPhases() {
           >
             ${phase.isNegative ? 'Negative' : 'Positive'}
           </button>
+
+          <!-- Gemini Phase-level Layer Order badge -->
+          ${phaseLayerOrderBadgeHtml}
         </div>
         
         <!-- Controls -->
@@ -1717,6 +1878,24 @@ window.toggleTokenCore = function(phaseId, tokenId) {
   if (!token) return;
 
   token.isCore = !token.isCore;
+
+  // Coreをセットした場合、そのトークンのGemini「⚠競合」バインディングを削除する
+  if (token.isCore) {
+    const tb = window._piaBindings?.tokenBadges;
+    if (tb) {
+      const key = token.text.toLowerCase().trim();
+      const entries = tb.get(key);
+      if (entries) {
+        const filtered = entries.filter(e => e.type !== 'geminiConflict');
+        if (filtered.length > 0) {
+          tb.set(key, filtered);
+        } else {
+          tb.delete(key);
+        }
+      }
+    }
+  }
+
   const action = token.isCore ? 'Core に設定' : 'Core を解除';
   showToast(`"${token.text}" を ${action}しました`, token.isCore ? 'success' : 'warning');
   renderApp();
